@@ -1,0 +1,363 @@
+\documentclass[conference]{IEEEtran}
+\IEEEoverridecommandlockouts
+\usepackage{cite}
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{graphicx}
+\usepackage{textcomp}
+\usepackage{xcolor}
+\usepackage{booktabs}
+\usepackage{multirow}
+\usepackage{tikz}
+\usetikzlibrary{positioning,arrows.meta,fit,backgrounds}
+\usepackage[hidelinks]{hyperref}
+\makeatletter
+\newcommand{\linebreakand}{\end{@IEEEauthorhalign}\hfill\mbox{}\par\mbox{}\hfill\begin{@IEEEauthorhalign}}
+\makeatother
+\newcommand{\fillin}[1]{\textcolor{red}{[#1]}}
+
+\begin{document}
+
+\title{OMNI-Oral: A Calibrated, Uncertainty-Aware Multimodal Pipeline for Screening Oral Potentially Malignant Disorders from Smartphone Photographs}
+
+\author{
+\IEEEauthorblockN{\fillin{Author Name 1}}
+\IEEEauthorblockA{\textit{\fillin{Department}} \\
+\fillin{Institution}\\
+\fillin{City, State, Country}}
+\and
+\IEEEauthorblockN{\fillin{Author Name 2}}
+\IEEEauthorblockA{\textit{\fillin{Department}} \\
+\fillin{Institution}\\
+\fillin{City, State, Country}}
+\and
+\IEEEauthorblockN{\fillin{Author Name 3}}
+\IEEEauthorblockA{\textit{\fillin{Department}} \\
+\fillin{Institution}\\
+\fillin{City, State, Country}}
+\linebreakand
+\IEEEauthorblockN{\fillin{Author Name 4}}
+\IEEEauthorblockA{\textit{\fillin{Department}} \\
+\fillin{Institution}\\
+\fillin{City, State, Country}}
+\and
+\IEEEauthorblockN{\fillin{Guide Name}}
+\IEEEauthorblockA{\textit{Project Guide, \fillin{Department}} \\
+\fillin{Institution}\\
+\fillin{City, State, Country}}
+}
+
+\maketitle
+
+\begin{abstract}
+Oral cancer is often diagnosed late, although most cases are preceded by visible oral potentially malignant disorders (OPMD) that a smartphone photograph can capture. Published multimodal pipelines report point accuracies on one curated dataset and leave open how a model behaves on poor photographs, how far its probabilities can be trusted and whether it transfers to a new clinic. This paper presents OMNI-Oral, a locally runnable implementation and extension of a four-block multimodal pipeline (cavity segmentation, MobileNetV3-Large image encoder, XGBoost DART metadata extractor and early-fusion classifier). It adds an upload quality gate with degradation-aware training, a data-driven choice among five class-imbalance strategies, a seven-member patient-bootstrap ensemble with temperature scaling, validation-fixed screening thresholds, an uncertainty band that returns \emph{indeterminate} instead of a guess, and Grad-CAM, gated-attention and SHAP explanations in a web application. Trained on 1,383 public photographs from two sources (OralTriD and CODE) with a patient-level split, the served pipeline reaches 89.8\% accuracy (95\% CI 86.0--93.2), macro F1 0.894, MCC 0.789 and AUC 0.960 on 285 held-out images, with expected calibration error 0.036; 5-fold patient-grouped cross-validation gives 89.5 $\pm$ 2.1\%. At the screening threshold sensitivity is 89.8\% at 88.6\% specificity. Leave-one-site-out testing, however, drops accuracy to 26.8--29.0\%, showing that the in-distribution figures do not transfer across sources. The paper reports both and argues that the cross-source result, not the headline accuracy, is the honest estimate for a new clinic.
+\end{abstract}
+
+\begin{IEEEkeywords}
+oral cancer, oral potentially malignant disorders, multimodal deep learning, MobileNetV3, XGBoost, early fusion, calibration, deep ensembles, uncertainty, image quality, shortcut learning, leave-one-site-out
+\end{IEEEkeywords}
+
+\section{Introduction}
+Lip and oral cavity cancers account for about 390,000 new cases and 188,000 deaths a year worldwide, with the largest share in South and South-East Asia, where tobacco, alcohol and areca nut use are common \cite{bray2024}. More than 90\% of these tumours are oral squamous cell carcinomas, and many are preceded by OPMD such as leukoplakia, erythroplakia, oral submucous fibrosis and oral lichen planus \cite{warnakulasuriya2021}. These lesions are visible, so an inexpensive photograph taken by a community health worker could triage patients for specialist review long before symptoms appear. In practice, specialists are scarce where the disease is most common, and many patients present at an advanced stage.
+
+Deep learning on clinical photographs has been shown to separate suspicious from non-suspicious oral lesions \cite{welikala2020}, and Devindi \emph{et al.} proposed a multimodal pipeline that combines a segmented image with five metadata fields (age, sex, smoking, alcohol and betel quid) and reached 81\% accuracy and an MCC of 0.57 with a MobileNetV3-Large encoder \cite{devindi2024}. Three questions that matter for screening remain open in such work. First, field photographs are blurred, noisy, compressed and badly lit, and a model trained on curated images may fail silently on them. Second, a single point probability does not say when the model is unsure, and an uncalibrated score cannot be mapped to a referral threshold. Third, a model trained on one or two sources may learn the source rather than the lesion \cite{geirhos2020}, which in-distribution metrics do not reveal.
+
+This work builds a runnable system around the published pipeline and evaluates it with audits designed to challenge its headline figure. The main contributions are:
+\begin{itemize}
+\item An open, CPU-only implementation of the four-block multimodal pipeline with a FastAPI service and a web application that shows the decision, the ensemble agreement and three explanations.
+\item A low-quality-image path: degradation-aware training over six corruption types and three severities, and a quality gate that scores, corrects or rejects each upload.
+\item A reliability layer: a validation-based choice among five imbalance strategies, a bagged seven-member ensemble, temperature scaling, a screening threshold fixed at 90\% validation sensitivity and an \emph{indeterminate} band driven by member disagreement.
+\item An evaluation on 1,383 public photographs that reports patient-cluster bootstrap confidence intervals, cross-validation, per-source and per-lesion results and leave-one-site-out testing, and keeps synthetic-data results separate from real ones.
+\end{itemize}
+
+Section~II reviews related work, Section~III describes the system, Section~IV gives the experimental setup, Section~V reports and discusses the results, Section~VI states the limitations and Section~VII concludes.
+
+\section{Related Work}
+Convolutional networks pretrained on ImageNet are the usual starting point for oral lesion photographs because labelled sets are small. Welikala \emph{et al.} classified lesions in smartphone photographs into referral categories with ResNet-101 and localised them with Faster R-CNN \cite{welikala2020}. Devindi \emph{et al.} compared six encoders and found that MobileNetV3-Large \cite{howard2019} gave the best trade-off; they segmented the oral cavity with a U-Net \cite{ronneberger2015}, encoded metadata with an XGBoost \cite{chen2016} DART \cite{rashmi2015} booster and fused both in an early-fusion classifier trained with a class-weighted loss \cite{devindi2024}. Their limitations section lists a small single-population dataset, class imbalance, the absence of adjunct test results and the need for lesion localisation, which this work takes as its starting list.
+
+Imbalance is usually handled by loss weighting, focal loss \cite{lin2017} or oversampling such as SMOTE \cite{chawla2002}; which works best depends on the data. Modern networks are often over-confident, and temperature scaling is a simple post-hoc fix \cite{guo2017}. Ensembles of independently trained networks improve both accuracy and uncertainty estimates \cite{lakshminarayanan2017}. Robustness to common corruptions such as blur, noise and compression is measured by benchmarks such as ImageNet-C \cite{hendrycks2019}. Gated attention pooling \cite{ilse2018}, Grad-CAM \cite{selvaraju2017} and SHAP \cite{lundberg2017} provide weakly supervised localisation and feature attributions. Shortcut learning, where a model exploits a spurious cue such as acquisition site, is a known failure of medical imaging models \cite{geirhos2020}, and leave-one-site-out evaluation is the standard way to expose it.
+
+\section{Proposed System}
+\subsection{Architecture Overview}
+OMNI-Oral consists of a React web client, a FastAPI server and a set of modelling modules written with PyTorch \cite{paszke2019}, timm and XGBoost (Fig.~\ref{fig:arch}). An uploaded photograph first passes through the quality gate. The accepted image is optionally cropped to the oral cavity by the U-Net (Block~1), encoded by a frozen MobileNetV3-Large (Block~2) and fused with the metadata representation (Block~3) in the classifier (Block~4). Seven classifier heads form an ensemble whose calibrated mean and spread drive a three-way decision: \emph{refer}, \emph{routine} or \emph{indeterminate}. The server returns the decision with Grad-CAM, attention and SHAP outputs.
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[font=\scriptsize, >={Stealth[length=1.5mm]},
+ b/.style={draw, rounded corners=1.5pt, align=center, minimum height=8mm, text width=15.5mm, inner sep=1.5pt, fill=#1}, b/.default=white]
+\node[b=gray!10] (img) at (0,0) {Smartphone\\photograph};
+\node[b=orange!15] (q) at (2.15,0) {Quality gate\\score/fix/reject};
+\node[b=blue!8] (seg) at (4.3,0) {Block 1\\U-Net ROI};
+\node[b=blue!8] (enc) at (6.45,0) {Block 2\\MobileNetV3\\$\to$128-d};
+\node[b=gray!10] (meta) at (0,-1.25) {Metadata\\age, sex, habits};
+\node[b=green!12] (xgb) at (2.15,-1.25) {Block 3\\XGBoost DART};
+\node[b=green!12] (fc) at (4.3,-1.25) {FC+ReLU\\2$\to$32-d};
+\node[b=purple!10, text width=15.5mm] (fus) at (6.45,-1.25) {Block 4\\early fusion\\160-d MLP};
+\node[b=purple!10] (ens) at (6.45,-2.5) {7 bagged heads\\temperature $T$};
+\node[b=red!10] (dec) at (4.3,-2.5) {refer / routine /\\indeterminate};
+\node[b=yellow!18] (xai) at (2.15,-2.5) {Grad-CAM,\\attention, SHAP};
+\node[b=gray!5] (ui) at (0,-2.5) {FastAPI +\\web app};
+\draw[->] (img)--(q); \draw[->] (q)--(seg); \draw[->] (seg)--(enc); \draw[->] (enc)--(fus);
+\draw[->] (meta)--(xgb); \draw[->] (xgb)--(fc); \draw[->] (fc)--(fus);
+\draw[->] (fus)--(ens); \draw[->] (ens)--(dec); \draw[->] (dec)--(xai); \draw[->] (xai)--(ui);
+\end{tikzpicture}
+\caption{OMNI-Oral architecture: quality gate, the four pipeline blocks, the calibrated ensemble with its three-way decision, and the explanation and serving layers.}
+\label{fig:arch}
+\end{figure}
+
+\subsection{Quality Gate and Degradation-Aware Training}
+Field photographs suffer from focus blur, hand shake, sensor noise, compression, low resolution and poor lighting. During training every image receives degraded copies produced by a random chain of one to four of these six operations at mild, moderate or severe strength, so that the encoder features seen by the classifier cover the degraded domain. At inference the quality gate measures resolution, exposure, contrast, sharpness (variance of the Laplacian), noise level (Immerk{\ae}r's estimator), JPEG blockiness and colour cast and combines them into a 0--100 score. A photograph is then (i) analysed as is, (ii) \emph{enhanced} by upscaling, denoising, gamma and contrast correction or unsharp masking, (iii) analysed but flagged as low confidence, or (iv) rejected with a request to retake it when the lens is covered, exposure is crushed, blur is extreme or the image is smaller than 40 pixels.
+
+\subsection{Image Encoder and Metadata Extractor}
+Block~2 uses an ImageNet-pretrained MobileNetV3-Large \cite{howard2019} at $224\times224$ pixels. Its weights are frozen and its 1,280-d pooled features are cached, and a linear layer projects them to 128 dimensions, as in \cite{devindi2024}. Block~3 encodes age (min--max scaled) and one-hot sex, smoking, alcohol and betel-quid habits into a 9-d vector. An XGBoost classifier with the DART booster (forest normalisation, weighted sampling, rate\_drop 0.3, skip\_drop 0.2, subsample 0.6) maps it to two class scores; missing values are passed as NaN and routed natively by the trees. A fully connected layer with ReLU lifts the two scores to 32 dimensions.
+
+\subsection{Fusion Classifier and Class-Imbalance Handling}
+Block~4 concatenates the 128-d image and 32-d metadata vectors and applies a GELU multilayer perceptron ($160\to64\to16\to1$, dropout 0.3) with a sigmoid output, trained with AdamW (learning rate $10^{-3}$, weight decay $10^{-4}$). The reference loss is the class-weighted binary cross-entropy of \cite{devindi2024} with weights
+\begin{equation}
+w_c = \frac{N}{K\,n_c},
+\end{equation}
+where $N$ is the number of training images, $K=2$ the number of classes and $n_c$ the count of class $c$. Instead of fixing this choice, five strategies are trained with three seeds each: plain BCE, the weighted BCE above, class-weighted focal loss \cite{lin2017}
+\begin{equation}
+\mathcal{L}_{\text{focal}} = -w_c\,(1-p_t)^{\gamma}\log p_t,\quad \gamma=2,
+\end{equation}
+class-balanced sampling, and feature-space SMOTE \cite{chawla2002}, which creates synthetic minority embeddings $\tilde{z} = z_i + \lambda (z_j - z_i)$, $\lambda\sim U(0,1)$, between a minority sample $z_i$ and one of its five nearest minority neighbours $z_j$. The strategy with the highest mean \emph{validation} MCC is used for the final model; test numbers are reported only for transparency.
+
+When the training set mixes sources whose class mix differs, the source itself becomes a cue for the label. Two counter-measures are switched on automatically when more than one source is present: site$\times$label balanced sampling, which draws each image with probability proportional to $1/\sqrt{\max(n_{s,y},30)}$ for its (site, label) cell, and metadata dropout, which blanks the metadata of 50\% of training rows so that missing metadata cannot identify a source.
+
+As a second opinion, an attention head replaces global average pooling of the $7\times7$ encoder map with gated attention pooling \cite{ilse2018}; its attention weights act as a weakly supervised lesion map learnt from image-level labels only.
+
+\subsection{Ensemble, Calibration and Decision Policy}
+Seven heads are trained on patient-level bootstrap resamples with different seeds. For an image with member logits $z_1,\dots,z_7$, the calibrated probability is
+\begin{equation}
+\hat{p} = \sigma\!\left(\frac{1}{7T}\sum_{k=1}^{7} z_k\right),
+\end{equation}
+where the temperature $T$ minimises the validation negative log-likelihood \cite{guo2017}. The uncertainty $u$ is the standard deviation of the member probabilities $\sigma(z_k)$. On the validation set a screening threshold $t_s$ is chosen as the highest threshold that reaches at least 90\% sensitivity, and an uncertainty cut $u^*$ as the 85th percentile of validation uncertainty. The served decision is
+\begin{equation}
+d = \begin{cases}
+\text{indeterminate}, & u > u^* \ \text{or}\ |\hat{p}-0.5| < 0.1,\\
+\text{refer}, & \hat{p} \ge t_s,\\
+\text{routine}, & \text{otherwise,}
+\end{cases}
+\end{equation}
+and an \emph{indeterminate} result carries the advice not to rule out disease and to refer. All thresholds are fixed on validation data before the test set is touched.
+
+\subsection{Explainability and Application}
+For each prediction the server returns Grad-CAM \cite{selvaraju2017} on the encoder, the gated-attention map with a lesion-focus box, per-feature SHAP contributions \cite{lundberg2017} from the XGBoost booster and a per-modality probe that rescores the image with neutral metadata and the metadata alone. The web application (Fig.~\ref{fig:app}) shows the calibrated probability, the decision, the ensemble agreement, the quality score and the three explanations, and displays a notice that the system is a research prototype and not a medical device.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{figs/app.png}
+\caption{Analysis view of the web application for a held-out OPMD photograph: calibrated ensemble probability, \emph{refer} decision, ensemble agreement and per-modality probe (left); quality score and image views with Grad-CAM, attention and lesion-focus tabs (right top); SHAP risk-factor attribution (right bottom).}
+\label{fig:app}
+\end{figure}
+
+\section{Experimental Setup}
+\subsection{Datasets}
+The dataset of \cite{devindi2024} is available only on request, so two public sources were used. OralTriD \cite{oraltrid} contributed 808 images, with leukoplakia and lichen planus mapped to OPMD and benign ulcers to benign; it carries no metadata. CODE \cite{codev5} contributed 575 images (one normal photograph per person plus all normal-variant, OPMD and cancer images) with age, sex, smoking, alcohol and areca or smokeless-tobacco use; normal and normal-variant images were mapped to benign and OPMD and cancer to OPMD. Images were downscaled to 640 pixels and near-duplicate photographs were grouped under one patient identifier. In total 1,383 images from 1,228 patients were split 60/20/20 at patient level into 824 training (358 OPMD), 274 validation (121 OPMD) and 285 test images (118 OPMD), so that no patient appears in two splits. The two sources differ sharply: 68\% of OralTriD test images are OPMD against 3\% of CODE test images. The public photographs have no oral-cavity masks, so Block~1 is disabled for the real-data model and the whole photograph is the region of interest. A procedurally generated dataset with the same structure (1,577 images, with cavity masks) was used only to exercise the segmentation and robustness code; its results are labelled as synthetic.
+
+\subsection{Evaluation Protocol and Metrics}
+With true positives $TP$, true negatives $TN$, false positives $FP$ and false negatives $FN$ for the OPMD class, the Matthews correlation coefficient is
+\begin{equation}
+\resizebox{0.9\columnwidth}{!}{$\text{MCC} = \dfrac{TP\cdot TN - FP\cdot FN}{\sqrt{(TP+FP)(TP+FN)(TN+FP)(TN+FN)}},$}
+\end{equation}
+and macro precision, recall and F1 are averaged over the two classes. Probabilistic quality is measured with the area under the ROC curve (AUC), the Brier score and the expected calibration error over $B=10$ bins,
+\begin{equation}
+\text{ECE} = \sum_{b=1}^{B} \frac{|S_b|}{n}\,\bigl|\text{acc}(S_b) - \text{conf}(S_b)\bigr|.
+\end{equation}
+95\% confidence intervals are obtained with 1,000 patient-cluster bootstrap resamples of the test set. Generalisation is assessed by patient-grouped 5-fold cross-validation and by leave-one-site-out testing, in which the model is trained on one source and tested on the other. The test report passes every test image through the full served pipeline, including the quality gate; training-side comparisons (ablations, imbalance strategies) use cached encoder features. Training took 756~s on a Windows CPU, and inference through the served pipeline takes 327~ms per image.
+
+\section{Results and Discussion}
+\subsection{Classification Metrics}
+Table~\ref{tab:main} gives the held-out results of the served pipeline. The confusion matrix of the single early-fusion head is 154 true benign, 13 false positives, 16 false negatives and 102 true OPMD. The patient-grouped 5-fold cross-validation gives a similar mean with a standard deviation of about two points, so the test split is not unusually easy. The ensemble has an AUC of 0.961 against 0.959 for the best single head (Fig.~\ref{fig:roc}); its contribution is calibration and uncertainty rather than accuracy.
+
+\begin{table}[t]
+\caption{Held-out Test Results of the Served Pipeline (285 Images, 247 Patients)}
+\label{tab:main}
+\centering
+\begin{tabular}{lcc}
+\toprule
+Metric & Value & 95\% CI (patient bootstrap) \\
+\midrule
+Accuracy & 0.898 & 0.860--0.932 \\
+Macro F1 & 0.894 & 0.855--0.929 \\
+MCC & 0.789 & 0.710--0.861 \\
+AUC & 0.960 & 0.936--0.980 \\
+ECE / Brier & 0.036 / 0.076 & -- \\
+\midrule
+5-fold CV accuracy & 0.895 $\pm$ 0.021 & 0.869--0.921 \\
+5-fold CV MCC & 0.787 $\pm$ 0.042 & 0.736--0.839 \\
+5-fold CV AUC & 0.955 $\pm$ 0.021 & 0.929--0.981 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{figs/roc.pdf}
+\caption{ROC curves of the single early-fusion head and the seven-member ensemble on the 285-image test split, with the three operating points of Table~\ref{tab:ops}.}
+\label{fig:roc}
+\end{figure}
+
+\subsection{Ablation Study}
+Table~\ref{tab:abl} repeats the ablations of \cite{devindi2024}. Early fusion is the best variant on every metric, ahead of late fusion with weights 0.8/0.2 and of the image-only model. Because Block~1 is disabled on the real data, the image-only rows with and without the U-Net are identical and are reported once. The metadata-only XGBoost model reaches 80.7\% accuracy, which is high for five demographic and habit fields. This is consistent with a source shortcut: OralTriD images, which are mostly OPMD, carry no metadata at all, so ``metadata missing'' alone points to the OPMD-rich source. Section~V-E tests this directly.
+
+\begin{table}[t]
+\caption{Ablation Study on the Test Split (Single Heads)}
+\label{tab:abl}
+\centering
+\begin{tabular}{lcccc}
+\toprule
+Variant & Acc. & F1 & MCC & AUC \\
+\midrule
+Image only & 0.888 & 0.885 & 0.772 & 0.948 \\
+Metadata only (XGBoost) & 0.807 & 0.807 & 0.667 & 0.834 \\
+Late fusion (0.8/0.2) & 0.888 & 0.886 & 0.773 & 0.951 \\
+\textbf{Early fusion (proposed)} & \textbf{0.898} & \textbf{0.895} & \textbf{0.790} & \textbf{0.959} \\
+Gated-attention head & 0.902 & 0.899 & 0.799 & 0.963 \\
+\bottomrule
+\end{tabular}
+\\[1mm]\footnotesize Attention head: mean of three seeds.
+\end{table}
+
+\subsection{Class-Imbalance Strategies}
+Table~\ref{tab:imb} compares the five strategies. Feature-space SMOTE had the highest validation MCC (0.730) and was selected. On the test split plain BCE and class-balanced sampling scored slightly higher (MCC 0.804 against 0.798), but the differences are within about one standard deviation across seeds, and choosing on test data would bias the reported figure. The paper's weighted BCE was the weakest on this dataset, which illustrates why the choice is made per dataset rather than fixed.
+
+\begin{table}[t]
+\caption{Class-Imbalance Strategies (Mean of Three Seeds)}
+\label{tab:imb}
+\centering
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{lccc}
+\toprule
+Strategy & Val. MCC & Test MCC & Test F1 \\
+\midrule
+Plain BCE & 0.711 & 0.804 $\pm$ 0.011 & 0.901 \\
+Weighted BCE \cite{devindi2024} & 0.723 & 0.771 $\pm$ 0.009 & 0.885 \\
+Class-weighted focal loss & 0.717 & 0.790 $\pm$ 0.011 & 0.894 \\
+Class-balanced sampling & 0.711 & 0.804 $\pm$ 0.011 & 0.901 \\
+\textbf{Feature-space SMOTE (chosen)} & \textbf{0.730} & 0.798 $\pm$ 0.012 & 0.899 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Calibration, Operating Points and Uncertainty}
+The fitted temperature is $T=3.63$, meaning that the raw ensemble was strongly over-confident. Temperature scaling lowered the test ECE from 0.088 to 0.039 and the negative log-likelihood from 0.509 to 0.260 (Fig.~\ref{fig:calib}a); on validation the ECE fell from 0.118 to 0.026. Table~\ref{tab:ops} lists the operating points of the served pipeline. The screening threshold, fixed at 90\% validation sensitivity, reached 89.8\% sensitivity and 92.5\% negative predictive value on the test set, so the validation target transferred.
+
+\begin{table}[t]
+\caption{Operating Points of the Served Pipeline on the Test Split}
+\label{tab:ops}
+\centering
+\begin{tabular}{lccccc}
+\toprule
+Operating point & $t$ & Sens. & Spec. & PPV & NPV \\
+\midrule
+Default & 0.50 & 85.6 & 92.8 & 89.4 & 90.1 \\
+Screening ($\geq$90\% val. sens.) & 0.34 & 89.8 & 88.6 & 84.8 & 92.5 \\
+Balanced (Youden on val.) & 0.35 & 89.8 & 89.2 & 85.5 & 92.5 \\
+\bottomrule
+\end{tabular}
+\\[1mm]\footnotesize Sensitivity, specificity, PPV and NPV in \%.
+\end{table}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{figs/calib.pdf}
+\caption{(a) Reliability diagram of the ensemble before and after temperature scaling. (b) Accuracy and MCC when the least certain cases are deferred, as a function of the fraction of test images that receive an automatic decision.}
+\label{fig:calib}
+\end{figure}
+
+The uncertainty band flagged 12.6\% of test images as indeterminate. Accuracy on the remaining confident cases was 92.4\% against 66.7\% on the flagged ones, and member disagreement ranked errors with an AUC of 0.839. Deferring the least certain 20\% raised accuracy to 95.2\% and MCC to 0.898, and deferring 30\% gave 97.5\% (Fig.~\ref{fig:calib}b). In the served pipeline 102 images (36\%) were sent to \emph{refer}, of which 92\% were OPMD; 36 (13\%) were \emph{indeterminate}; and 147 (52\%) were \emph{routine}, of which 7\% were OPMD. Eleven of the 118 OPMD images were routed to routine review, which is the figure a screening programme would have to accept or reduce.
+
+\subsection{Subgroups and Cross-Site Generalisation}
+Table~\ref{tab:site} breaks the test results down by source and Table~\ref{tab:lesion} by lesion type. On CODE, accuracy is 98.3\% but the split holds only three OPMD images, of which one was detected, so its sensitivity is not meaningful. On OralTriD, which is harder, accuracy is 83.9\% with 87.0\% sensitivity. Normal and normal-variant photographs were all classified correctly; benign ulcers, which can look inflamed, were the main source of false positives (77.4\% correct).
+
+\begin{table}[t]
+\caption{Test Results by Source and Leave-One-Site-Out}
+\label{tab:site}
+\centering
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{lccccc}
+\toprule
+Source & Images & OPMD & Acc. & Sens./Spec. & AUC \\
+\midrule
+CODE & 117 & 3\% & 98.3 & 33.3 / 100.0 & 0.725 \\
+OralTriD & 168 & 68\% & 83.9 & 87.0 / 77.4 & 0.903 \\
+\midrule
+\multicolumn{6}{l}{\emph{Leave-one-site-out (train on the other source)}} \\
+CODE held out & 575 & -- & 26.8 & MCC 0.071 & 0.709 \\
+OralTriD held out & 808 & -- & 29.0 & MCC 0.014 & 0.528 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[t]
+\caption{Test Accuracy by Lesion Type}
+\label{tab:lesion}
+\centering
+\begin{tabular}{lccc}
+\toprule
+Lesion type & Class & Images & Correct (\%) \\
+\midrule
+Normal & benign & 85 & 100.0 \\
+Variation of normal & benign & 29 & 100.0 \\
+Benign ulcer & benign & 53 & 77.4 \\
+Leukoplakia & OPMD & 60 & 85.0 \\
+Lichen planus & OPMD & 55 & 89.1 \\
+OPMD (other) / oral cancer & OPMD & 1 / 2 & 0.0 / 50.0 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Leave-one-site-out testing is the most important result of this paper. A model trained on CODE alone and tested on OralTriD, or the reverse, reaches only 26.8--29.0\% accuracy with an MCC close to zero, although the AUC on held-out CODE (0.709) shows that some ranking signal survives. Each source contains almost only one class for most lesion types, so a model trained on one source never sees the lesion types of the other: CODE has almost no leukoplakia or lichen planus and OralTriD has no normal mucosa. Within a mixed split, the model can therefore separate the classes partly by recognising the source (camera, framing, colour balance and the presence of metadata). The site$\times$label balanced sampling and metadata dropout reduce this shortcut inside the mixed training set but cannot create the missing lesion types. The in-distribution 89.8\% should therefore be read as an upper bound for photographs that resemble these two sources, not as the accuracy expected at a new clinic.
+
+\subsection{Robustness to Low-Quality Photographs (Synthetic Data)}
+The degradation benchmark was run on the 323-image test split of the synthetic dataset, where each image was degraded with a fixed seed (Fig.~\ref{fig:robust}). Under the strongest mixed degradations the clean-trained baseline fell from 82.0\% to 60.7\%, whereas the degradation-trained model with the quality gate kept 70.9\%. The largest gain was on sensor noise (51.7\% to 80.2\%) and the next on JPEG artefacts (72.8\% to 81.7\%); clean accuracy did not fall (82.0\% to 83.0\%). Low resolution and motion blur were not improved. The gate rejected at most 5\% of images, under bad lighting. Because these images are synthetic, the study validates the robustness mechanism, not clinical accuracy; the real-data model was trained with one degraded copy per image, and its own degraded-test benchmark is \fillin{pending: to be added after the current retraining run}.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{figs/robust.pdf}
+\caption{Accuracy under synthetic degradations on the 323-image synthetic test split: clean-trained baseline versus the degradation-trained model served behind the quality gate.}
+\label{fig:robust}
+\end{figure}
+
+\subsection{Comparison with the Reference Pipeline}
+Devindi \emph{et al.} reported 81\% accuracy, macro F1 0.78 and MCC 0.57 on their own 2,271-image dataset \cite{devindi2024}. The present figures (89.8\%, 0.894 and 0.789) are higher, but the datasets, label definitions and class mixes differ, and the leave-one-site-out result shows how much of the in-distribution score can come from the source. The two sets of numbers are therefore not directly comparable, and no claim of improvement over the reference is made.
+
+\section{Limitations}
+\begin{itemize}
+\item The model is trained on two public sources whose class mix differs sharply, and it does not transfer between them (26.8--29.0\% leave-one-site-out accuracy).
+\item Only CODE carries metadata, so the contribution of the metadata branch cannot be separated cleanly from the source cue; adjunct inputs (toluidine blue, salivary biomarkers) are implemented but untested on real data.
+\item The public photographs have no cavity masks, so Block~1 was not evaluated on real images, and there are no lesion boxes to score the attention maps.
+\item The robustness study uses synthetic data; oral cancer and rare OPMD types have only a handful of test images.
+\item There is no prospective study, no clinician comparison and no biopsy-confirmed external cohort. The system is a research prototype, not a medical device.
+\end{itemize}
+
+\section{Conclusion and Future Work}
+OMNI-Oral turns a published multimodal oral-lesion pipeline into a runnable screening prototype and adds a quality gate, a data-driven imbalance strategy, a calibrated ensemble with an uncertainty band, and explanations. On 285 held-out public photographs it reaches 89.8\% accuracy, MCC 0.789 and AUC 0.960 with an ECE of 0.036, keeps 89.8\% sensitivity at a screening threshold fixed on validation data, and identifies a group of uncertain cases on which its accuracy is much lower. The same model fails across sources, and the paper reports that failure alongside the headline. Future work will add further public sources (BMIOCD and the reference dataset of \cite{devindi2024}) so that every lesion type appears at more than one site, train a lesion detector on annotated boxes, evaluate on a prospective, biopsy-confirmed cohort from a new clinic, and compare the system with general dental practitioners. \fillin{Add results of the extended model from the current retraining run here if they change the figures above.}
+
+\section*{Acknowledgment}
+The authors thank \fillin{department / institution} for computing facilities, the creators of the OralTriD and CODE datasets for releasing them, and the open-source communities behind PyTorch, timm, XGBoost, FastAPI and React.
+
+\begin{thebibliography}{00}
+\bibitem{bray2024} F. Bray \emph{et al.}, ``Global cancer statistics 2022: GLOBOCAN estimates of incidence and mortality worldwide for 36 cancers in 185 countries,'' \emph{CA: Cancer J. Clin.}, vol. 74, no. 3, pp. 229--263, 2024.
+\bibitem{warnakulasuriya2021} S. Warnakulasuriya \emph{et al.}, ``Oral potentially malignant disorders: A consensus report from an international seminar on nomenclature and classification, convened by the WHO Collaborating Centre for Oral Cancer,'' \emph{Oral Diseases}, vol. 27, no. 8, pp. 1862--1880, 2021.
+\bibitem{welikala2020} R. A. Welikala \emph{et al.}, ``Automated detection and classification of oral lesions using deep learning for early detection of oral cancer,'' \emph{IEEE Access}, vol. 8, pp. 132677--132693, 2020.
+\bibitem{devindi2024} G. A. I. Devindi \emph{et al.}, ``Multimodal deep convolutional neural network pipeline for AI-assisted early detection of oral cancer,'' \emph{IEEE Access}, vol. 12, pp. 124375--124390, 2024, doi: 10.1109/ACCESS.2024.3454338.
+\bibitem{geirhos2020} R. Geirhos \emph{et al.}, ``Shortcut learning in deep neural networks,'' \emph{Nature Machine Intelligence}, vol. 2, pp. 665--673, 2020.
+\bibitem{howard2019} A. Howard \emph{et al.}, ``Searching for MobileNetV3,'' in \emph{Proc. IEEE/CVF ICCV}, 2019, pp. 1314--1324.
+\bibitem{ronneberger2015} O. Ronneberger, P. Fischer, and T. Brox, ``U-Net: Convolutional networks for biomedical image segmentation,'' in \emph{Proc. MICCAI}, 2015, pp. 234--241.
+\bibitem{chen2016} T. Chen and C. Guestrin, ``XGBoost: A scalable tree boosting system,'' in \emph{Proc. ACM SIGKDD}, 2016, pp. 785--794.
+\bibitem{rashmi2015} K. V. Rashmi and R. Gilad-Bachrach, ``DART: Dropouts meet multiple additive regression trees,'' in \emph{Proc. AISTATS}, 2015, pp. 489--497.
+\bibitem{lin2017} T.-Y. Lin, P. Goyal, R. Girshick, K. He, and P. Doll\'ar, ``Focal loss for dense object detection,'' in \emph{Proc. IEEE ICCV}, 2017, pp. 2980--2988.
+\bibitem{chawla2002} N. V. Chawla, K. W. Bowyer, L. O. Hall, and W. P. Kegelmeyer, ``SMOTE: Synthetic minority over-sampling technique,'' \emph{J. Artif. Intell. Res.}, vol. 16, pp. 321--357, 2002.
+\bibitem{guo2017} C. Guo, G. Pleiss, Y. Sun, and K. Q. Weinberger, ``On calibration of modern neural networks,'' in \emph{Proc. ICML}, 2017, pp. 1321--1330.
+\bibitem{lakshminarayanan2017} B. Lakshminarayanan, A. Pritzel, and C. Blundell, ``Simple and scalable predictive uncertainty estimation using deep ensembles,'' in \emph{Advances in Neural Information Processing Systems 30}, 2017.
+\bibitem{hendrycks2019} D. Hendrycks and T. Dietterich, ``Benchmarking neural network robustness to common corruptions and perturbations,'' in \emph{Proc. ICLR}, 2019.
+\bibitem{ilse2018} M. Ilse, J. M. Tomczak, and M. Welling, ``Attention-based deep multiple instance learning,'' in \emph{Proc. ICML}, 2018, pp. 2127--2136.
+\bibitem{selvaraju2017} R. R. Selvaraju \emph{et al.}, ``Grad-CAM: Visual explanations from deep networks via gradient-based localization,'' in \emph{Proc. IEEE ICCV}, 2017, pp. 618--626.
+\bibitem{lundberg2017} S. M. Lundberg and S.-I. Lee, ``A unified approach to interpreting model predictions,'' in \emph{Advances in Neural Information Processing Systems 30}, 2017.
+\bibitem{paszke2019} A. Paszke \emph{et al.}, ``PyTorch: An imperative style, high-performance deep learning library,'' in \emph{Advances in Neural Information Processing Systems 32}, 2019.
+\bibitem{oraltrid} ``OralTriD: Oral lesion image dataset,'' Zenodo, 2025, doi: 10.5281/zenodo.15702341. \fillin{verify authors/title}
+\bibitem{codev5} ``CODE: Oral cavity image dataset, version 5,'' figshare, 2025, doi: 10.6084/m9.figshare.30550889.v5. \fillin{verify authors/title}
+\end{thebibliography}
+
+\end{document}

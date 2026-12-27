@@ -1,0 +1,96 @@
+@import "tailwindcss";
+
+/* Light theme. Semantic tokens: paper = page background, fg = foreground ink.
+   Accents are deepened versions of the original teal / coral palette so they keep
+   contrast on a light surface. */
+@theme {
+  --font-display: "Instrument Serif", ui-serif, Georgia, serif;
+  --font-sans: "Inter Tight", ui-sans-serif, system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, monospace;
+  --color-paper: #f6f4f0;
+  --color-paper-2: #efece6;
+  --color-fg: #0f1720;
+  --color-line: rgba(15, 23, 32, 0.1);
+  --color-mute: #5d6878;
+  --color-teal: #0f9b8e;
+  --color-coral: #e8553f;
+  --color-peach: #d9714a;
+  --color-amber: #c4860a;
+  --color-violet: #7c5cf0;
+}
+
+html { scroll-behavior: smooth; background: var(--color-paper); }
+body {
+  margin: 0; color: var(--color-fg); font-family: var(--font-sans);
+  -webkit-font-smoothing: antialiased; overflow-x: hidden;
+}
+::selection { background: rgba(15, 155, 142, 0.22); }
+
+/* backdrop blur is the most expensive thing on the page while the 3D canvas animates
+   underneath; a mostly-opaque fill needs far less of it */
+.glass {
+  background: linear-gradient(180deg, rgba(255,255,255,0.86), rgba(255,255,255,0.66));
+  border: 1px solid var(--color-line);
+  box-shadow: 0 1px 2px rgba(15,23,32,0.04), 0 12px 32px -12px rgba(15,23,32,0.12);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+}
+.glow-border { position: relative; }
+.glow-border::before {
+  content: ""; position: absolute; inset: -1px; border-radius: inherit; padding: 1px;
+  background: conic-gradient(from var(--a, 0deg), transparent 0 60%, #0f9b8e, #e8553f, transparent 90%);
+  -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+  -webkit-mask-composite: xor; mask-composite: exclude;
+  animation: spin-a 6s linear infinite; pointer-events: none;
+}
+@property --a { syntax: "<angle>"; initial-value: 0deg; inherits: false; }
+@keyframes spin-a { to { --a: 360deg; } }
+
+.grain::after {
+  content: ""; position: fixed; inset: -50%; pointer-events: none; z-index: 60; opacity: .035;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='160' height='160'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.9' numOctaves='3'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E");
+  animation: grain 1.2s steps(6) infinite;
+  will-change: transform;
+}
+@keyframes grain { 0%{transform:translate(0,0)} 33%{transform:translate(-3%,2%)} 66%{transform:translate(2%,-3%)} 100%{transform:translate(0,0)} }
+
+.marquee { animation: marquee 38s linear infinite; will-change: transform; }
+@keyframes marquee { to { transform: translateX(-50%); } }
+
+.scanline { animation: scan 2.2s cubic-bezier(.6,0,.4,1) infinite; }
+@keyframes scan { 0% { top: 0% } 50% { top: 100% } 100% { top: 0% } }
+
+.grid-bg {
+  background-image: linear-gradient(rgba(15,23,32,.05) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(15,23,32,.05) 1px, transparent 1px);
+  background-size: 56px 56px;
+  mask-image: radial-gradient(ellipse at center, #000 30%, transparent 75%);
+}
+
+input[type=range] { accent-color: #0f9b8e; }
+
+/* skeletons: one gradient sweep, transform-only so it stays on the compositor */
+.skeleton { position: relative; overflow: hidden; background: rgba(15,23,32,0.045); }
+.skeleton::after {
+  content: ""; position: absolute; inset: 0; transform: translateX(-100%);
+  background: linear-gradient(90deg, transparent, rgba(255,255,255,0.65), transparent);
+  animation: shimmer 1.4s cubic-bezier(.65,0,.35,1) infinite; will-change: transform;
+}
+@keyframes shimmer { to { transform: translateX(100%); } }
+.scene-skeleton {
+  background: radial-gradient(circle at 35% 30%, rgba(255,210,194,.9), rgba(232,85,63,.35) 45%, rgba(15,155,142,.12) 70%, transparent 72%);
+  animation: breathe 2.4s cubic-bezier(.65,0,.35,1) infinite; will-change: transform, opacity;
+}
+@keyframes breathe { 0%,100% { transform: scale(.92); opacity: .55 } 50% { transform: scale(1); opacity: .9 } }
+.fade-in { animation: fade-in .6s cubic-bezier(.22,1,.36,1) both; }
+@keyframes fade-in { from { opacity: 0 } to { opacity: 1 } }
+
+/* keyboard focus that matches the look */
+:focus-visible { outline: 2px solid var(--color-teal); outline-offset: 3px; border-radius: 10px; }
+button { -webkit-tap-highlight-color: transparent; }
+
+@media (prefers-reduced-motion: reduce) {
+  html { scroll-behavior: auto; }
+  .grain::after, .marquee, .glow-border::before, .scanline, .skeleton::after, .scene-skeleton { animation: none; }
+  *, *::before, *::after { transition-duration: .01ms !important; }
+}

@@ -1,0 +1,14 @@
+backend/.venv/
+backend/data/
+backend/artifacts/*.pt
+__pycache__/
+frontend/node_modules/
+frontend/dist/
+backend/artifacts/feature_cache.pt
+backend/artifacts_real/feature_cache*.pt
+backend/artifacts_real_v1/
+backend/artifacts_real_v2/
+backend/artifacts_real_oraltrid_only/
+backend/*.log
+backend/.pytest_cache/
+frontend/.impeccable/
